@@ -1,0 +1,445 @@
+diff --git a/src/index.ts b/src/index.ts
+index 0eb1027..d83e76d 100644
+--- a/src/index.ts
++++ b/src/index.ts
+@@ -100,6 +100,9 @@ protocol.registerSchemesAsPrivileged([
+ // Ozone platform hint: Required for Wayland support
+ app.commandLine.appendSwitch('ozone-platform-hint', 'auto');
+ 
++// Allow playback requested through the local API without a manual click.
++app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
++
+ // SharedArrayBuffer: Required for downloader (@ffmpeg/core-mt)
+ // OverlayScrollbar: Required for overlay scrollbars
+ // UseOzonePlatform: Required for Wayland support
+diff --git a/src/plugins/api-server/backend/routes/control.ts b/src/plugins/api-server/backend/routes/control.ts
+index 48ab32a..482be6e 100644
+--- a/src/plugins/api-server/backend/routes/control.ts
++++ b/src/plugins/api-server/backend/routes/control.ts
+@@ -565,6 +565,126 @@ const routes = {
+       },
+     },
+   }),
++  playlists: createRoute({
++    method: 'get',
++    path: `/api/${API_VERSION}/playlists`,
++    summary: 'list personal playlists',
++    description:
++      'Read playlists visible in the signed-in YouTube Music library',
++    responses: {
++      200: {
++        description: 'Personal playlists',
++        content: {
++          'application/json': {
++            schema: z.object({
++              playlists: z.array(
++                z.object({
++                  id: z.string(),
++                  title: z.string(),
++                }),
++              ),
++            }),
++          },
++        },
++      },
++      502: {
++        description: 'Pear could not load the playlist library',
++        content: {
++          'application/json': { schema: z.object({ error: z.string() }) },
++        },
++      },
++    },
++  }),
++  playSong: createRoute({
++    method: 'post',
++    path: `/api/${API_VERSION}/play-song`,
++    summary: 'open and play a song',
++    description: 'Open a song in the Pear player and confirm playback',
++    request: {
++      body: {
++        description: 'YouTube Music video ID',
++        content: {
++          'application/json': {
++            schema: z.object({
++              videoId: z.string().regex(/^[A-Za-z0-9_-]{11}$/),
++            }),
++          },
++        },
++      },
++    },
++    responses: {
++      200: {
++        description: 'Song playback started',
++        content: {
++          'application/json': {
++            schema: z.object({
++              videoId: z.string(),
++              title: z.string(),
++              artist: z.string(),
++              isPaused: z.literal(false),
++            }),
++          },
++        },
++      },
++      422: {
++        description: 'Pear could not open the song',
++        content: {
++          'application/json': { schema: z.object({ error: z.string() }) },
++        },
++      },
++      502: {
++        description: 'Pear could not confirm playback',
++        content: {
++          'application/json': { schema: z.object({ error: z.string() }) },
++        },
++      },
++    },
++  }),
++  playPlaylist: createRoute({
++    method: 'post',
++    path: `/api/${API_VERSION}/playlist`,
++    summary: 'play a YouTube Music playlist',
++    description: 'Open and play a playlist in the Pear Desktop player',
++    request: {
++      body: {
++        description: 'YouTube Music playlist ID',
++        content: {
++          'application/json': {
++            schema: z.object({
++              playlistId: z.string().regex(/^[A-Za-z0-9_-]{5,128}$/),
++              shuffle: z.boolean().optional(),
++            }),
++          },
++        },
++      },
++    },
++    responses: {
++      200: {
++        description: 'Playlist playback started',
++        content: {
++          'application/json': {
++            schema: z.object({
++              playlistId: z.string(),
++              title: z.string(),
++              isPaused: z.literal(false),
++            }),
++          },
++        },
++      },
++      422: {
++        description: 'Playlist could not be opened or played',
++        content: {
++          'application/json': { schema: z.object({ error: z.string() }) },
++        },
++      },
++      502: {
++        description: 'Pear could not confirm playback',
++        content: {
++          'application/json': { schema: z.object({ error: z.string() }) },
++        },
++      },
++    },
++  }),
+ };
+ 
+ type PromiseOrValue<T> = T | Promise<T>;
+@@ -867,4 +987,236 @@ export const register = (
+     ctx.status(200);
+     return ctx.json(response as object);
+   });
++  app.openapi(routes.playSong, async (ctx) => {
++    const { videoId } = ctx.req.valid('json');
++    const url = `https://music.youtube.com/watch?v=${encodeURIComponent(videoId)}`;
++
++    try {
++      await window.loadURL(url);
++    } catch (error) {
++      const detail = error instanceof Error ? error.message : String(error);
++      ctx.status(422);
++      return ctx.json(
++        { error: `O Pear não conseguiu abrir a faixa: ${detail}` },
++        422,
++      );
++    }
++
++    let lastPlayRequestAt = 0;
++    const deadline = Date.now() + 20000;
++    while (Date.now() < deadline) {
++      const current = await songInfoGetter();
++      if (current?.videoId === videoId) {
++        if (current.isPaused === false) {
++          ctx.status(200);
++          return ctx.json(
++            {
++              videoId,
++              title: current.title,
++              artist: current.artist,
++              isPaused: false,
++            },
++            200,
++          );
++        }
++        if (
++          current.isPaused === true &&
++          Date.now() - lastPlayRequestAt >= 3000
++        ) {
++          controller.play();
++          lastPlayRequestAt = Date.now();
++        }
++      }
++      await new Promise((resolve) => setTimeout(resolve, 300));
++    }
++
++    ctx.status(502);
++    return ctx.json(
++      { error: 'O Pear abriu a faixa, mas ainda não confirmou a reprodução.' },
++      502,
++    );
++  });
++  app.openapi(routes.playlists, async (ctx) => {
++    const readPlaylists = (waitForResults: boolean) =>
++      window.webContents.executeJavaScript(
++        `new Promise((resolve) => {
++        const deadline = ${waitForResults ? 'Date.now() + 20000' : 'Date.now()'};
++        const collectDeep = (root, selector, output = []) => {
++          output.push(...root.querySelectorAll(selector));
++          for (const element of root.querySelectorAll('*')) {
++            if (element.shadowRoot) collectDeep(element.shadowRoot, selector, output);
++          }
++          return output;
++        };
++        const readPlaylists = () => {
++          const playlists = [];
++          const addPlaylist = (id, title) => {
++            const normalizedId = typeof id === 'string'
++              ? id.replace(/^VL(?=(?:PL|UU|LL|RD|OLAK5|MPREb|FL|WL|PU))/i, '')
++              : '';
++            const normalizedTitle = typeof title === 'string' ? title.trim() : '';
++            if (normalizedId && normalizedTitle && /^[A-Za-z0-9_-]{5,128}$/.test(normalizedId)) {
++              playlists.push({ id: normalizedId, title: normalizedTitle });
++            }
++          };
++          for (const element of collectDeep(
++            document,
++            'ytmusic-two-row-item-renderer, ytmusic-playlist-renderer, ytmusic-guide-entry-renderer',
++          )) {
++            const data = element.data || element.__data?.data;
++            const endpoint = data?.navigationEndpoint;
++            const browse = endpoint?.browseEndpoint;
++            const pageType = browse?.browseEndpointContextSupportedConfigs
++              ?.browseEndpointContextMusicConfig?.pageType;
++            const browseId = browse?.browseId;
++            const rawId = endpoint?.watchPlaylistEndpoint?.playlistId ||
++              (pageType === 'MUSIC_PAGE_TYPE_PLAYLIST' || browseId?.startsWith('VL')
++                ? browseId?.replace(/^VL/, '')
++                : null);
++            const title = data?.title?.runs?.map((run) => run.text || '').join('') ||
++              data?.title?.simpleText;
++            addPlaylist(rawId, title);
++          }
++          for (const anchor of collectDeep(document, 'a[href*="/playlist?list="]')) {
++            let id;
++            try {
++              id = new URL(anchor.getAttribute('href'), location.href).searchParams.get('list');
++            } catch {}
++            const title = anchor.getAttribute('title')?.trim() ||
++              anchor.getAttribute('aria-label')?.trim() ||
++              anchor.textContent?.trim();
++            addPlaylist(id, title);
++          }
++          return [...new Map(playlists.map((item) => [item.id, item])).values()];
++        };
++        const poll = () => {
++          const playlists = readPlaylists();
++          if (playlists.length || !${waitForResults} || Date.now() >= deadline) {
++            resolve(playlists);
++            return;
++          }
++          setTimeout(poll, 300);
++        };
++        poll();
++      })`,
++      ) as Promise<unknown>;
++    let rawPlaylists = new URL(window.webContents.getURL()).pathname === '/library/playlists'
++      ? await readPlaylists(false) : [];
++
++    if (Array.isArray(rawPlaylists) && rawPlaylists.length === 0) {
++      try {
++        await window.loadURL('https://music.youtube.com/library/playlists');
++      } catch (error) {
++        const detail = error instanceof Error ? error.message : String(error);
++        ctx.status(502);
++        return ctx.json(
++          { error: `O Pear não conseguiu abrir sua biblioteca: ${detail}` },
++          502,
++        );
++      }
++      rawPlaylists = await readPlaylists(true);
++    }
++
++    if (!Array.isArray(rawPlaylists)) {
++      ctx.status(502);
++      return ctx.json(
++        { error: 'O Pear retornou um formato inválido para as playlists.' },
++        502,
++      );
++    }
++
++    const playlists: { id: string; title: string }[] = [];
++    for (const item of rawPlaylists) {
++      if (
++        typeof item !== 'object' ||
++        item === null ||
++        !('id' in item) ||
++        typeof item.id !== 'string' ||
++        !/^[A-Za-z0-9_-]{5,128}$/.test(item.id) ||
++        !('title' in item) ||
++        typeof item.title !== 'string'
++      ) {
++        ctx.status(502);
++        return ctx.json(
++          { error: 'O Pear retornou uma playlist inválida.' },
++          502,
++        );
++      }
++      playlists.push({ id: item.id, title: item.title });
++    }
++
++    ctx.status(200);
++    return ctx.json({ playlists }, 200);
++  });
++  app.openapi(routes.playPlaylist, async (ctx) => {
++    const { playlistId, shuffle = false } = ctx.req.valid('json');
++    const url = `https://music.youtube.com/playlist?list=${encodeURIComponent(playlistId)}`;
++
++    try {
++      await window.loadURL(url);
++    } catch (error) {
++      const detail = error instanceof Error ? error.message : String(error);
++      ctx.status(422);
++      return ctx.json(
++        { error: `O Pear não conseguiu abrir essa playlist: ${detail}` },
++        422,
++      );
++    }
++
++    // A watch URL carries the whole playlist into the queue. Header controls
++    // vary between layouts, while playable track rows expose a video ID.
++    const firstTrack: unknown = await window.webContents.executeJavaScript(
++      `new Promise((resolve) => {
++        const deadline = Date.now() + 14000;
++        function read() {
++          const rows = document.querySelectorAll('ytmusic-playlist-shelf-renderer ytmusic-responsive-list-item-renderer, ytmusic-shelf-renderer ytmusic-responsive-list-item-renderer');
++          const tracks = [];
++          for (const row of rows) {
++            const data = row.data || row.__data?.data;
++            const link = row.querySelector('a[href*="watch?v="]');
++            const id = data?.playlistItemData?.videoId || (link && new URL(link.href).searchParams.get('v'));
++            if (/^[A-Za-z0-9_-]{11}$/.test(id || '')) tracks.push(id);
++          }
++          if (tracks.length) return resolve(tracks[${shuffle ? 'Math.floor(Math.random() * tracks.length)' : '0'}]);
++          if (Date.now() >= deadline) return resolve(null);
++          setTimeout(read, 250);
++        }
++        read();
++      })`,
++    );
++    if (typeof firstTrack !== 'string' || !/^[A-Za-z0-9_-]{11}$/.test(firstTrack)) {
++      return ctx.json({ error: 'Não encontrei faixas disponíveis nessa playlist. Confira a lista e a conta do Pear.' }, 422);
++    }
++    const playlistTitle = await window.webContents.executeJavaScript(
++      `document.title.replace(/\\s*[-–]\\s*YouTube Music$/i, '').trim()`,
++    );
++    await window.loadURL(`https://music.youtube.com/watch?v=${firstTrack}&list=${encodeURIComponent(playlistId)}`);
++    let lastPlayRequestAt = 0;
++    const deadline = Date.now() + 20000;
++    while (Date.now() < deadline) {
++      const current = await songInfoGetter();
++      if (current?.playlistId === playlistId && current.videoId === firstTrack && current.isPaused === false) {
++        ctx.status(200);
++        return ctx.json(
++          {
++            playlistId,
++            title: typeof playlistTitle === 'string' ? playlistTitle : '',
++            isPaused: false,
++          },
++          200,
++        );
++      }
++      if (current?.playlistId === playlistId && current.isPaused && Date.now() - lastPlayRequestAt >= 3000) {
++        controller.play();
++        lastPlayRequestAt = Date.now();
++      }
++      await new Promise((resolve) => setTimeout(resolve, 300));
++    }
++
++    ctx.status(502);
++    return ctx.json(
++      { error: 'O Pear abriu a playlist, mas não confirmou a reprodução.' },
++      502,
++    );
++  });
+ };
+diff --git a/src/providers/song-info-front.ts b/src/providers/song-info-front.ts
+index c6a4af3..d207073 100644
+--- a/src/providers/song-info-front.ts
++++ b/src/providers/song-info-front.ts
+@@ -226,10 +226,7 @@ export const setupSongInfo = (api: MusicPlayer) => {
+   });
+ 
+   const playPausedHandler = (e: Event, status: string) => {
+-    if (
+-      e.target instanceof HTMLVideoElement &&
+-      Math.round(e.target.currentTime) > 0
+-    ) {
++    if (e.target instanceof HTMLVideoElement) {
+       window.ipcRenderer.send('peard:play-or-paused', {
+         isPaused: status === 'pause',
+         elapsedSeconds: Math.floor(e.target.currentTime),
+@@ -350,8 +347,10 @@ export const setupSongInfo = (api: MusicPlayer) => {
+       playerOverlay?.playerOverlayRenderer?.browserMediaSession?.browserMediaSessionRenderer?.album?.runs?.at(
+         0,
+       )?.text;
+-    data.videoDetails.elapsedSeconds = 0;
+-    data.videoDetails.isPaused = false;
++    const video = document.querySelector<HTMLVideoElement>('video');
++    data.videoDetails.elapsedSeconds = video?.currentTime ?? 0;
++    data.videoDetails.playlistId = api.getVideoData()?.list || new URL(location.href).searchParams.get('list') || undefined;
++    data.videoDetails.isPaused = video?.paused ?? true;
+ 
+     window.ipcRenderer.send('peard:video-src-changed', data);
+   }
+diff --git a/src/providers/song-info.ts b/src/providers/song-info.ts
+index 40880c7..68cd1ab 100644
+--- a/src/providers/song-info.ts
++++ b/src/providers/song-info.ts
+@@ -83,7 +83,7 @@ const handleData = async (
+     url: '',
+     album: undefined,
+     videoId: '',
+-    playlistId: '',
++    playlistId: data.videoDetails?.playlistId || '',
+     mediaType: MediaType.Audio,
+     tags: [],
+   } satisfies SongInfo;
+@@ -93,7 +93,7 @@ const handleData = async (
+     songInfo.uploadDate = microformat.uploadDate;
+     songInfo.url = microformat.urlCanonical?.split('&')[0];
+     songInfo.playlistId =
+-      URL.parse(microformat.urlCanonical)?.searchParams?.get('list') ?? '';
++      songInfo.playlistId || URL.parse(microformat.urlCanonical)?.searchParams?.get('list') || '';
+     if (microformat.pageOwnerDetails?.externalChannelId) {
+       songInfo.artistUrl = `https://music.\u0079\u006f\u0075\u0074\u0075\u0062\u0065.com/channel/${microformat.pageOwnerDetails.externalChannelId}`;
+     }
+diff --git a/src/types/get-player-response.ts b/src/types/get-player-response.ts
+index 522414c..233a9a5 100644
+--- a/src/types/get-player-response.ts
++++ b/src/types/get-player-response.ts
+@@ -468,6 +468,7 @@ export interface GetPlayerResponseVideoDetails {
+   musicVideoType: string;
+   isLiveContent: boolean;
+   elapsedSeconds: number;
++  playlistId?: string;
+   isPaused: boolean;
+ 
+   // music only

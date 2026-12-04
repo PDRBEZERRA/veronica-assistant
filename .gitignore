@@ -1,0 +1,56 @@
+# Python
+__pycache__/
+**/__pycache__/
+*.py[cod]
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.env
+venv/
+.venv/
+env/
+
+# ADA Specific Local Data
+backend/reference.jpg
+backend/settings.json
+backend/last_cad_generation.json
+long_term_memory/
+projects/
+output.stl
+cad_outputs/
+
+# Node.js
+node_modules/
+dist/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# Electron
+dist-electron/
+release/
+out/
+
+# IDE
+.vscode/
+.idea/
+
+# OS
+.DS_Store
+Thumbs.db
+/perfil-veronica.txt
+/perfil-veronica.tmp
+
+/ultima-conversa.json
+/ultima-conversa.tmp
+
+# Personal notes, diagnostics, and local companion builds
+DOSSIÊ-*.txt
+LEVANTAMENTO-COMPARATIVO-*.txt
+trace.txt
+debug_*.py
+grep_trace.py
+read_trace.py
+pear-desktop-playlist-build/

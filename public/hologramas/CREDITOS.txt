@@ -1,0 +1,4 @@
+ShibaInu.glb, Fox.glb e Horse.glb — Quaternius, Ultimate Animated Animal Pack.
+Licença CC0 1.0: https://creativecommons.org/publicdomain/zero/1.0/
+Autor: https://quaternius.com/packs/ultimateanimatedanimals.html
+Distribuição GLB: https://github.com/trebeljahr/quaternius-showcase/tree/0128ca510d653bb04d6d1e4885bd8890b5050b4f/public/glb/animals_pack
